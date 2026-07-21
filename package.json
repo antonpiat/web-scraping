@@ -9,7 +9,7 @@
     "build": "nest build",
     "format": "prettier --write \"src/**/*.ts\" \"test/**/*.ts\"",
     "scrape": "ts-node src/cli/scrape.ts",
-    "playwright:install": "playwright install",
+    "playwright:install": "pnpm exec playwright install chromium",
     "start": "nest start",
     "start:dev": "nest start --watch",
     "start:debug": "nest start --debug --watch",
