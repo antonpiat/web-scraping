@@ -10,12 +10,12 @@ export class ExcelExportService {
 
     sheet.columns = [
       { header: 'Source', key: 'source', width: 14 },
-      { header: 'Title', key: 'title', width: 55 },
-      { header: 'URL', key: 'url', width: 60 },
-      { header: 'Date Posted', key: 'datePosted', width: 22 },
-      { header: 'Location', key: 'location', width: 26 },
-      { header: 'Price', key: 'price', width: 14 },
-      { header: 'Contact Name', key: 'contactName', width: 20 },
+      { header: 'Title', key: 'title', width: 25 },
+      { header: 'URL', key: 'url', width: 25 },
+      { header: 'Date Posted', key: 'datePosted', width: 15 },
+      { header: 'Location', key: 'location', width: 15 },
+      { header: 'Price', key: 'price', width: 8 },
+      { header: 'Contact Name', key: 'contactName', width: 14 },
       { header: 'Phone', key: 'phone', width: 18 },
       { header: 'Email', key: 'email', width: 26 },
       { header: 'Poster Type', key: 'posterType', width: 14 },
