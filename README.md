@@ -13,9 +13,9 @@ pnpm run playwright:install
 
 Copy `.env.sample` to `.env` and edit:
 
-- `SITE_URL` — base site URL used to build search URLs (required when `--url` is not passed)
+- `SITE_URL` — base search URL template; keeps params like `bundleDuplicates`, `cat`, and `#search=…` (required when `--url` is not passed)
 - `KEYWORD` — default search keyword
-- `POSTED_IN_DAYS` — `0` = today only
+- `POSTED_TODAY` — `true` = Craigslist `postedToday=1` + client-side today check; `false` = no date filter (scrolls to collect older listings up to `maxListings`)
 - `CATEGORY` — category code for the search URL builder
 
 ## Run
@@ -35,8 +35,11 @@ pnpm run scrape -- --area="region" --location="Region Name" --keyword="floor cle
 ### Useful flags
 
 ```bash
-pnpm run scrape -- --area="region" --keyword="floor cleaning" --postedInDays=0 --maxListings=60 --concurrency=3
+pnpm run scrape -- --area="region" --keyword="floor cleaning" --postedToday=false --maxListings=60 --concurrency=3
 ```
+
+- `--postedToday=true` — only listings posted today
+- `--postedToday=false` — all dates; scraper scrolls the search results until it reaches `--maxListings` or no more results load
 
 ## Output
 

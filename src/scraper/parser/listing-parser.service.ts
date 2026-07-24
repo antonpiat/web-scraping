@@ -12,16 +12,28 @@ export class ListingParserService {
     );
     if (hourlyWithDollar) return hourlyWithDollar[0].replace(/\s+/g, '');
 
-    const hourly = normalized.match(/\b\d{1,4}(?:\.\d{1,2})?\s*\/\s*(?:hr|hour)\b/i);
+    const hourly = normalized.match(
+      /\b\d{1,4}(?:\.\d{1,2})?\s*\/\s*(?:hr|hour)\b/i,
+    );
     if (hourly) return hourly[0].replace(/\s+/g, '');
 
     const money = normalized.match(/\$\s?\d{1,4}(?:,\d{3})*(?:\.\d{1,2})?/g);
     if (money) {
-      const meaningful = money.map((m) => m.replace(/\s+/g, '')).find((m) => m !== '$0');
+      const meaningful = money
+        .map((m) => m.replace(/\s+/g, ''))
+        .find((m) => m !== '$0');
       if (meaningful) return meaningful;
     }
 
-    const tokens = ['negotiable', 'nego', 'cheap', 'best offer', 'obo', 'free', 'trade'];
+    const tokens = [
+      'negotiable',
+      'nego',
+      'cheap',
+      'best offer',
+      'obo',
+      'free',
+      'trade',
+    ];
     const hit = tokens.find((t) => normalized.toLowerCase().includes(t));
     return hit ?? null;
   }
@@ -173,7 +185,12 @@ export class ListingParserService {
   extractLocation(raw: string): string | null {
     const normalized = raw.replace(/\s+/g, ' ').trim();
     if (!normalized) return null;
-    return normalized.replace(/^[\s(-]+/, '').replace(/[\s)]+$/, '').trim() || null;
+    return (
+      normalized
+        .replace(/^[\s(-]+/, '')
+        .replace(/[\s)]+$/, '')
+        .trim() || null
+    );
   }
 
   detectPosterType(text: string): PosterType {
@@ -195,6 +212,8 @@ export class ListingParserService {
       /\bservices\b/,
       /\bbusiness\b/,
     ];
-    return groupSignals.some((re) => re.test(normalized)) ? 'group' : 'individual';
+    return groupSignals.some((re) => re.test(normalized))
+      ? 'group'
+      : 'individual';
   }
 }

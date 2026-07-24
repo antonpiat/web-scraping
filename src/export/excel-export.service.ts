@@ -50,4 +50,3 @@ export class ExcelExportService {
     await workbook.xlsx.writeFile(outPath);
   }
 }
-

@@ -4,7 +4,7 @@ import { ListingParserService } from '../parser/listing-parser.service';
 import type { Listing } from '../types/listing';
 
 export type ScrapeOptions = {
-  postedInDays: number;
+  postedToday: boolean;
   maxListings: number;
   concurrency: number;
   headed: boolean;
@@ -28,9 +28,20 @@ type DetailSnapshot = {
   captcha: boolean;
 };
 
+type RawSearchCandidate = {
+  href: string;
+  abs: string;
+  title: string;
+  price: string;
+  location: string;
+};
+
 const GOTO_TIMEOUT_MS = 25_000;
 const BLOCKED_RESOURCE_TYPES = new Set(['image', 'media', 'font']);
 const LISTING_PATH_RE = /\/d\//;
+const SCROLL_STALL_LIMIT = 2;
+const SCROLL_PAUSE_MS = 800;
+const MAX_SCROLL_ROUNDS = 40;
 
 @Injectable()
 export class ListingScraperService {
@@ -47,7 +58,10 @@ export class ListingScraperService {
     const page = await context.newPage();
 
     try {
-      await page.goto(searchUrl, { waitUntil: 'commit', timeout: GOTO_TIMEOUT_MS });
+      await page.goto(searchUrl, {
+        waitUntil: 'domcontentloaded',
+        timeout: GOTO_TIMEOUT_MS,
+      });
 
       if (await this.isCaptchaPage(page)) {
         throw new Error(
@@ -55,19 +69,29 @@ export class ListingScraperService {
         );
       }
 
-      const links = await this.extractListingLinksFromSearchPage(page);
+      const links = await this.extractListingLinksFromSearchPage(
+        page,
+        opts.maxListings,
+      );
       const limited = links.slice(0, Math.max(0, opts.maxListings));
       const results: Listing[] = [];
 
       let idx = 0;
-      const workerCount = Math.max(1, Math.min(opts.concurrency, limited.length || 1));
+      const workerCount = Math.max(
+        1,
+        Math.min(opts.concurrency, limited.length || 1),
+      );
       const workers = Array.from({ length: workerCount }, async () => {
         const workerPage = await context.newPage();
         try {
           while (true) {
             const cur = idx++;
             if (cur >= limited.length) return;
-            const detail = await this.scrapeDetailPage(workerPage, limited[cur], opts).catch(() => null);
+            const detail = await this.scrapeDetailPage(
+              workerPage,
+              limited[cur],
+              opts,
+            ).catch(() => null);
             if (detail) results.push(detail);
           }
         } finally {
@@ -94,24 +118,72 @@ export class ListingScraperService {
     });
   }
 
-  private async extractListingLinksFromSearchPage(page: Page): Promise<SearchListingLink[]> {
+  private async extractListingLinksFromSearchPage(
+    page: Page,
+    maxListings: number,
+  ): Promise<SearchListingLink[]> {
     await page
       .locator('a[href*="/d/"]')
       .first()
-      .waitFor({ state: 'attached', timeout: 8_000 })
+      .waitFor({ state: 'attached', timeout: 12_000 })
       .catch(() => undefined);
 
+    const urls = new Map<string, SearchListingLink>();
+    let stallCount = 0;
     const baseUrl = page.url();
 
-    const candidates = await page.$$eval('a[href*="/d/"]', (as) =>
+    for (let round = 0; round < MAX_SCROLL_ROUNDS; round++) {
+      const before = urls.size;
+      this.mergeSearchCandidates(
+        urls,
+        await this.readSearchCandidates(page),
+        baseUrl,
+      );
+
+      if (urls.size >= maxListings) break;
+
+      if (urls.size === before) {
+        stallCount += 1;
+        if (stallCount >= SCROLL_STALL_LIMIT) break;
+      } else {
+        stallCount = 0;
+      }
+
+      await page.evaluate(() => {
+        const scrollRoot =
+          document.querySelector('.cl-search-results') ||
+          document.querySelector('#search-results') ||
+          document.querySelector('main') ||
+          document.scrollingElement ||
+          document.documentElement;
+
+        if (scrollRoot instanceof HTMLElement) {
+          scrollRoot.scrollTop = scrollRoot.scrollHeight;
+        }
+        window.scrollBy(0, Math.max(window.innerHeight, 900));
+      });
+
+      await new Promise((r) => setTimeout(r, SCROLL_PAUSE_MS));
+    }
+
+    return [...urls.values()];
+  }
+
+  private async readSearchCandidates(
+    page: Page,
+  ): Promise<RawSearchCandidate[]> {
+    return page.$$eval('a[href*="/d/"]', (as) =>
       as.map((a) => {
         const anchor = a as HTMLAnchorElement;
         const row = anchor.closest('li, .cl-search-result, .result-row');
         const price =
-          row?.querySelector('.price, .priceinfo, span.price')?.textContent?.trim() || '';
+          row
+            ?.querySelector('.price, .priceinfo, span.price')
+            ?.textContent?.trim() || '';
         const location =
-          row?.querySelector('.meta, .location, .result-hood, .nearby')?.textContent?.trim() ||
-          '';
+          row
+            ?.querySelector('.meta, .location, .result-hood, .nearby')
+            ?.textContent?.trim() || '';
         const title = (anchor.textContent ?? '').trim();
 
         return {
@@ -123,11 +195,22 @@ export class ListingScraperService {
         };
       }),
     );
+  }
 
-    const urls = new Map<string, SearchListingLink>();
+  private mergeSearchCandidates(
+    urls: Map<string, SearchListingLink>,
+    candidates: RawSearchCandidate[],
+    baseUrl: string,
+  ): void {
     for (const c of candidates) {
       const rawHref = String(c.href || c.abs || '').trim();
-      if (!rawHref || rawHref.startsWith('javascript:') || rawHref.startsWith('#')) continue;
+      if (
+        !rawHref ||
+        rawHref.startsWith('javascript:') ||
+        rawHref.startsWith('#')
+      ) {
+        continue;
+      }
 
       let resolved: string;
       try {
@@ -138,17 +221,15 @@ export class ListingScraperService {
 
       if (!LISTING_PATH_RE.test(resolved)) continue;
       if (resolved.includes('/search/')) continue;
-      if (!urls.has(resolved)) {
-        urls.set(resolved, {
-          url: resolved,
-          titleHint: c.title || undefined,
-          priceHint: c.price || undefined,
-          locationHint: c.location || undefined,
-        });
-      }
-    }
+      if (urls.has(resolved)) continue;
 
-    return [...urls.values()];
+      urls.set(resolved, {
+        url: resolved,
+        titleHint: c.title || undefined,
+        priceHint: c.price || undefined,
+        locationHint: c.location || undefined,
+      });
+    }
   }
 
   private async scrapeDetailPage(
@@ -156,9 +237,12 @@ export class ListingScraperService {
     link: SearchListingLink,
     opts: ScrapeOptions,
   ): Promise<Listing | null> {
-    await page.goto(link.url, { waitUntil: 'commit', timeout: GOTO_TIMEOUT_MS });
+    await page.goto(link.url, {
+      waitUntil: 'domcontentloaded',
+      timeout: GOTO_TIMEOUT_MS,
+    });
     await page
-      .locator('#postingbody')
+      .locator('#postingbody, .postingbody, time[datetime]')
       .first()
       .waitFor({ state: 'attached', timeout: 5_000 })
       .catch(() => undefined);
@@ -168,11 +252,48 @@ export class ListingScraperService {
         document.querySelector('#titletextonly')?.textContent?.trim() ||
         document.querySelector('h1')?.textContent?.trim() ||
         '';
-      const price = document.querySelector('span.price')?.textContent?.trim() || '';
-      const description = document.querySelector('#postingbody')?.textContent?.trim() || '';
-      const datetime = document.querySelector('time.datetime')?.getAttribute('datetime') || null;
+      const price =
+        document.querySelector('span.price')?.textContent?.trim() || '';
+      const description =
+        document.querySelector('#postingbody')?.textContent?.trim() ||
+        document.querySelector('.postingbody')?.textContent?.trim() ||
+        '';
+
+      const timeEl =
+        document.querySelector('time.datetime[datetime]') ||
+        document.querySelector('.postinginfos time[datetime]') ||
+        document.querySelector('time[datetime]');
+      let datetime = timeEl?.getAttribute('datetime') || null;
+
+      if (!datetime) {
+        for (const script of document.querySelectorAll(
+          'script[type="application/ld+json"]',
+        )) {
+          try {
+            const data = JSON.parse(script.textContent || '');
+            const nodes = Array.isArray(data) ? data : [data];
+            for (const node of nodes) {
+              const value =
+                node?.datePosted ||
+                node?.datePublished ||
+                node?.dateCreated ||
+                null;
+              if (typeof value === 'string' && value.trim()) {
+                datetime = value.trim();
+                break;
+              }
+            }
+            if (datetime) break;
+          } catch {
+            // ignore invalid JSON-LD
+          }
+        }
+      }
+
       const location =
-        document.querySelector('span.postingtitletext small')?.textContent?.trim() ||
+        document
+          .querySelector('span.postingtitletext small')
+          ?.textContent?.trim() ||
         document.querySelector('div.mapaddress')?.textContent?.trim() ||
         '';
       const pageTitle = document.title.toLowerCase();
@@ -200,19 +321,32 @@ export class ListingScraperService {
 
     const rawTitle = snapshot.title || link.titleHint || '';
     const title = this.parser.cleanTitle(rawTitle);
-    const rawDescription = snapshot.description.replace(/^QR Code Link to This Post\s*/i, '').trim();
+    const rawDescription = snapshot.description
+      .replace(/^QR Code Link to This Post\s*/i, '')
+      .trim();
     const description = rawDescription.replace(/\s+/g, ' ').trim();
 
-    const postedDate = snapshot.datetime ? new Date(snapshot.datetime) : null;
-    if (postedDate && !this.isWithinDays(postedDate, opts.postedInDays)) return null;
+    const postedDate = this.parsePostedDate(snapshot.datetime);
+    if (opts.postedToday) {
+      if (!postedDate || !this.isPostedToday(postedDate)) return null;
+    }
 
     const location =
       this.parser.extractLocation(snapshot.location) ||
       this.parser.extractLocation(link.locationHint ?? '') ||
       'not available';
-    const price = this.parser.resolvePrice(snapshot.price || link.priceHint || '', title, description);
+    const price = this.parser.resolvePrice(
+      snapshot.price || link.priceHint || '',
+      title,
+      description,
+    );
 
-    const contactText = [rawDescription, title, link.titleHint, snapshot.location]
+    const contactText = [
+      rawDescription,
+      title,
+      link.titleHint,
+      snapshot.location,
+    ]
       .filter(Boolean)
       .join('\n');
 
@@ -239,7 +373,7 @@ export class ListingScraperService {
       source: sourceHost,
       title: title || 'not available',
       url: link.url,
-      datePosted: postedDate ? postedDate.toISOString() : new Date().toISOString(),
+      datePosted: postedDate ? postedDate.toISOString() : 'not available',
       location,
       description: description || 'not available',
       price,
@@ -251,22 +385,23 @@ export class ListingScraperService {
     };
   }
 
+  private parsePostedDate(raw: string | null): Date | null {
+    if (!raw?.trim()) return null;
+    const d = new Date(raw.trim());
+    return Number.isNaN(d.getTime()) ? null : d;
+  }
+
   private async isCaptchaPage(page: Page): Promise<boolean> {
     const title = (await page.title().catch(() => '')).toLowerCase();
     return title.includes('robot') || title.includes('captcha');
   }
 
-  private isWithinDays(d: Date, postedInDays: number): boolean {
-    const days = Math.max(0, Math.floor(postedInDays));
+  private isPostedToday(d: Date): boolean {
     const now = new Date();
-
     const start = new Date(now);
     start.setHours(0, 0, 0, 0);
-    start.setDate(start.getDate() - days);
-
     const end = new Date(now);
     end.setHours(23, 59, 59, 999);
-
     return d.getTime() >= start.getTime() && d.getTime() <= end.getTime();
   }
 }

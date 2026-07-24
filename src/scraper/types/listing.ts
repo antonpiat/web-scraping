@@ -14,4 +14,3 @@ export type Listing = {
   category: string;
   posterType: PosterType;
 };
-

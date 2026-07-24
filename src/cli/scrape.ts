@@ -13,12 +13,20 @@ type Args = {
   location?: string;
   keyword?: string;
   category?: string;
-  postedInDays?: number;
+  postedToday?: boolean;
   out?: string;
   headed?: boolean;
   maxListings?: number;
   concurrency?: number;
 };
+
+function parseEnvBool(value: string | undefined, fallback = false): boolean {
+  if (value == null || value.trim() === '') return fallback;
+  const v = value.trim().toLowerCase();
+  if (['1', 'true', 'yes', 'y', 'on'].includes(v)) return true;
+  if (['0', 'false', 'no', 'n', 'off'].includes(v)) return false;
+  return fallback;
+}
 
 function slugify(s: string): string {
   return s
@@ -53,21 +61,53 @@ function buildAreaSearchUrl(args: Args, env: NodeJS.ProcessEnv): string {
     throw new Error('SITE_URL is required in .env when --url is not provided');
   }
 
-  let origin: string;
+  // Start from SITE_URL so params like bundleDuplicates, cat, and #search=… are kept.
+  let url: URL;
   try {
-    origin = new URL(site).origin;
+    url = new URL(site);
   } catch {
     throw new Error('SITE_URL must be a valid URL');
   }
 
   const area = deriveAreaSlug(args, env);
+  url.pathname = `/search/area/${encodeURIComponent(area)}`;
+
   const category = (args.category || env.CATEGORY || '').trim();
   const keyword = (args.keyword || env.KEYWORD || '').trim();
 
-  const url = new URL(`${origin}/search/area/${area}`);
+  // Override only when explicitly provided; otherwise keep SITE_URL values (e.g. cat=bbb).
   if (category) url.searchParams.set('cat', category);
   if (keyword) url.searchParams.set('query', keyword);
-  return url.toString();
+
+  if (Boolean(args.postedToday)) {
+    url.searchParams.set('postedToday', '1');
+  } else {
+    url.searchParams.delete('postedToday');
+  }
+
+  // Match Craigslist UI encoding (spaces as %20, not +).
+  return url.toString().replace(/\+/g, '%20');
+}
+
+/**
+ * Apply or clear Craigslist's postedToday URL filter.
+ * When false, strip postedToday even if --url / SITE_URL already includes it.
+ */
+function applyPostedTodayFilter(
+  searchUrl: string,
+  postedToday: boolean,
+): string {
+  try {
+    const url = new URL(searchUrl);
+    if (postedToday) {
+      url.searchParams.set('postedToday', '1');
+    } else {
+      url.searchParams.delete('postedToday');
+    }
+    return url.toString().replace(/\+/g, '%20');
+  } catch {
+    return searchUrl;
+  }
 }
 
 async function main() {
@@ -80,33 +120,73 @@ async function main() {
 
   const argv = (await yargs(pnpmArgs)
     .scriptName('scrape')
-    .option('url', { type: 'string', describe: 'Search URL to scrape (overrides builder)' })
-    .option('area', { type: 'string', describe: 'Region slug for search URL builder' })
-    .option('location', { type: 'string', describe: 'Human label for output + filename' })
+    .option('url', {
+      type: 'string',
+      describe: 'Search URL to scrape (overrides builder)',
+    })
+    .option('area', {
+      type: 'string',
+      describe: 'Region slug for search URL builder',
+    })
+    .option('location', {
+      type: 'string',
+      describe: 'Human label for output + filename',
+    })
     .option('keyword', { type: 'string', describe: 'Search keyword' })
-    .option('category', { type: 'string', describe: 'Category code for search URL builder' })
-    .option('postedInDays', { type: 'number', default: Number(process.env.POSTED_IN_DAYS || 0) })
+    .option('category', {
+      type: 'string',
+      describe: 'Category code for search URL builder',
+    })
+    .option('postedToday', {
+      type: 'boolean',
+      default: parseEnvBool(process.env.POSTED_TODAY, false),
+      describe:
+        'Only include listings posted today (Craigslist postedToday=1). false = no date filter',
+    })
     .option('out', { type: 'string', describe: 'Output .xlsx path (optional)' })
-    .option('headed', { type: 'boolean', default: false, describe: 'Run browser headed for debugging' })
-    .option('maxListings', { type: 'number', default: 60, describe: 'Max number of listings to visit' })
-    .option('concurrency', { type: 'number', default: 6, describe: 'Concurrent detail-page workers' })
+    .option('headed', {
+      type: 'boolean',
+      default: false,
+      describe: 'Run browser headed for debugging',
+    })
+    .option('maxListings', {
+      type: 'number',
+      default: 60,
+      describe: 'Max number of listings to visit',
+    })
+    .option('concurrency', {
+      type: 'number',
+      default: 6,
+      describe: 'Concurrent detail-page workers',
+    })
     .strict()
     .help().argv) as unknown as Args;
 
-  const searchUrl = argv.url?.trim() || buildAreaSearchUrl(argv, process.env);
-  const category = (argv.category || process.env.CATEGORY || '').trim();
+  const searchUrl = applyPostedTodayFilter(
+    argv.url?.trim() || buildAreaSearchUrl(argv, process.env),
+    Boolean(argv.postedToday),
+  );
+  // Prefer explicit category args; else reuse cat from the final search URL / SITE_URL.
+  const category =
+    (argv.category || process.env.CATEGORY || '').trim() ||
+    new URL(searchUrl).searchParams.get('cat')?.trim() ||
+    '';
 
-  const locationLabel = (argv.location || deriveAreaSlug(argv, process.env)).trim();
+  const locationLabel = (
+    argv.location || deriveAreaSlug(argv, process.env)
+  ).trim();
   const defaultOut = `${slugify(locationLabel)}_${formatDateYMD(new Date())}.xlsx`;
   const outPath = (argv.out?.trim() || defaultOut).replace(/^"+|"+$/g, '');
 
-  const app = await NestFactory.createApplicationContext(AppModule, { logger: ['error', 'warn'] });
+  const app = await NestFactory.createApplicationContext(AppModule, {
+    logger: ['error', 'warn'],
+  });
   try {
     const scraper = app.get(ListingScraperService);
     const exporter = app.get(ExcelExportService);
 
     const listings = await scraper.scrape(searchUrl, {
-      postedInDays: Number(argv.postedInDays ?? 0),
+      postedToday: Boolean(argv.postedToday),
       maxListings: Number(argv.maxListings ?? 60),
       concurrency: Number(argv.concurrency ?? 6),
       headed: Boolean(argv.headed),
@@ -115,15 +195,15 @@ async function main() {
 
     await exporter.exportListings(listings, outPath);
 
-    // eslint-disable-next-line no-console
-    console.log(JSON.stringify({ searchUrl, outPath, scraped: listings.length }, null, 2));
+    console.log(
+      JSON.stringify({ searchUrl, outPath, scraped: listings.length }, null, 2),
+    );
   } finally {
     await app.close();
   }
 }
 
 main().catch((err) => {
-  // eslint-disable-next-line no-console
   console.error(err);
   process.exitCode = 1;
 });

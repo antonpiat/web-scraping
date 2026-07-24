@@ -6,4 +6,3 @@ import { ExcelExportService } from './excel-export.service';
   exports: [ExcelExportService],
 })
 export class ExportModule {}
-
